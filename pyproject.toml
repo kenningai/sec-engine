@@ -1,11 +1,12 @@
 [project]
 name = "sec-engine"
-version = "0.4.0"
+version = "0.5.0"
 description = "LLM-optimized SEC EDGAR MCP server"
 license = "MIT"
 authors = [
     { name = "taika-st", email = "taika-st@users.noreply.github.com" },
 ]
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=1.0.0",
