@@ -1,0 +1,16 @@
+services:
+  sec-engine:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: sec-engine:latest
+    ports:
+      - "8000:8000"
+    environment:
+      SEC_EDGAR_USER_AGENT: "YourName your-email@example.com"
+      SEC_ENGINE_TRANSPORT: "streamable-http"
+      SEC_ENGINE_HOST: "0.0.0.0"
+      SEC_ENGINE_PORT: "8000"
+      SEC_ENGINE_PATH: "/mcp"
+      SEC_ENGINE_ALLOWED_HOSTS: "*"
+    restart: unless-stopped
