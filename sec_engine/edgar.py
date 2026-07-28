@@ -15,6 +15,18 @@ import httpx
 SEC_DATA = "https://data.sec.gov"
 SEC_WWW = "https://www.sec.gov"
 TICKERS_URL = f"{SEC_WWW}/files/company_tickers.json"
+EFTS_SEARCH = "https://efts.sec.gov/LATEST/search-index"
+
+# Archive files that are EDGAR scaffolding, never the filing's own content.
+_SCAFFOLD_SUFFIXES = (
+    "-index.html",
+    "-index-headers.html",
+    ".xsd",
+    ".jpg",
+    ".png",
+    ".gif",
+    ".xlsx",
+)
 
 # Key us-gaap concepts for the snapshot tool
 KEY_CONCEPTS = [
@@ -61,6 +73,13 @@ SECTION_ALIASES: dict[str, str | tuple[str, str]] = {
     "controls": "9A",
     "controls and procedures": "9A",
 }
+
+# Tags that end a line of text, vs. cells that only need separating.
+_BLOCK_TAGS = (
+    "p", "div", "br", "tr", "table", "li", "ul", "ol", "hr",
+    "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "blockquote",
+)
+_CELL_TAGS = ("td", "th")
 
 # Regex for Item headers in SEC filings
 ITEM_HEADER = re.compile(
@@ -163,13 +182,46 @@ class EdgarClient:
             f"{SEC_DATA}/api/xbrl/frames/{taxonomy}/{concept}/{currency}/{period}.json"
         )
 
-    async def filing_document(
-        self, cik: int, accession: str, filename: str
-    ) -> str:
+    async def archive_file(self, cik: int, accession: str, filename: str) -> str:
         """Fetch a specific document from a filing archive."""
         acc_clean = accession.replace("-", "")
         url = f"{SEC_WWW}/Archives/edgar/data/{cik}/{acc_clean}/{filename}"
         return await self._text(url)
+
+    async def filing_index(self, cik: int, accession: str) -> list[dict]:
+        """List every file in a filing's archive directory.
+
+        The archive lives under any CIK that is a *party* to the filing —
+        issuer or filer. The filing agent's CIK (the accession number prefix)
+        is not a party and will 404.
+        """
+        acc_clean = accession.replace("-", "")
+        url = f"{SEC_WWW}/Archives/edgar/data/{cik}/{acc_clean}/index.json"
+        data = await self._json(url)
+        return data.get("directory", {}).get("item", [])
+
+    async def full_text_search(
+        self,
+        query: str,
+        forms: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        ciks: str | None = None,
+    ) -> dict:
+        """EDGAR full-text search across all filers (2001-present)."""
+        params: dict[str, str] = {"q": query}
+        if forms:
+            params["forms"] = forms
+        if start_date:
+            params["startdt"] = start_date
+        if end_date:
+            params["enddt"] = end_date
+        if ciks:
+            params["ciks"] = ciks
+        async with self._semaphore:
+            r = await self._client().get(EFTS_SEARCH, params=params)
+            r.raise_for_status()
+            return r.json()
 
     # ── Helpers ────────────────────────────────────────────────────────
 
@@ -183,6 +235,168 @@ class EdgarClient:
             if acc == accession and i < len(docs):
                 return docs[i]
         return None
+
+    async def resolve_document(
+        self, cik: int, accession: str, filename: str | None = None
+    ) -> str | None:
+        """Pick which file in a filing to read.
+
+        Explicit filename wins. Otherwise ask submissions for the primary
+        document, and fall back to the archive index — which covers filings
+        older than the `recent` block and form types submissions omits.
+        """
+        if filename:
+            return filename
+        try:
+            doc = await self.find_primary_doc(cik, accession)
+            if doc:
+                return self.derender(doc)
+        except httpx.HTTPStatusError:
+            pass
+        try:
+            items = await self.filing_index(cik, accession)
+        except httpx.HTTPStatusError:
+            return None
+        return self.pick_primary(items, accession)
+
+    @staticmethod
+    def derender(filename: str) -> str:
+        """Strip EDGAR's XSL rendering prefix to reach the underlying source.
+
+        For ownership forms (144, 3, 4, 5) submissions reports primaryDocument
+        as e.g. 'xsl144X01/primary_doc.xml' — a stylesheet-rendered HTML view
+        of the XML that sits one directory up. Reading the rendering loses the
+        structure; reading the source is the whole point.
+        """
+        head, sep, tail = filename.partition("/")
+        if sep and head.lower().startswith("xsl"):
+            return tail
+        return filename
+
+    @staticmethod
+    def pick_primary(items: list[dict], accession: str) -> str | None:
+        """Choose the substantive document from an archive listing."""
+        names = [i.get("name", "") for i in items]
+        candidates = [
+            n
+            for n in names
+            if n
+            and not n.endswith(_SCAFFOLD_SUFFIXES)
+            and n != f"{accession}.txt"
+        ]
+        if not candidates:
+            return None
+        for preferred in ("primary_doc.xml", "primary-document.htm"):
+            if preferred in candidates:
+                return preferred
+        sizes = {i.get("name"): int(i.get("size") or 0) for i in items}
+        html = [n for n in candidates if n.endswith((".htm", ".html"))]
+        pool = html or candidates
+        return max(pool, key=lambda n: sizes.get(n, 0))
+
+    @staticmethod
+    def xml_to_dict(xml_text: str) -> Any:
+        """Parse SEC XML into nested dicts, stripping namespaces.
+
+        Repeated sibling tags collapse into a list, so multi-row structures
+        (Form 144 Table II, Form 4 transactions) come back as arrays.
+        """
+        from xml.etree import ElementTree
+
+        def convert(el) -> Any:
+            children = list(el)
+            if not children:
+                return (el.text or "").strip()
+            out: dict[str, Any] = {}
+            for child in children:
+                tag = child.tag.split("}")[-1]
+                value = convert(child)
+                if tag in out:
+                    if not isinstance(out[tag], list):
+                        out[tag] = [out[tag]]
+                    out[tag].append(value)
+                else:
+                    out[tag] = value
+            return out
+
+        root = ElementTree.fromstring(xml_text.strip())
+        return {root.tag.split("}")[-1]: convert(root)}
+
+    @staticmethod
+    def html_to_text(html: str) -> str:
+        """Strip HTML/XHTML to readable text, breaking lines only at blocks.
+
+        Inline-XBRL filings wrap individual words in their own <span>, so a
+        blanket newline separator puts one word per line — which silently
+        defeats every multi-word phrase search and mangles section headers.
+        Newlines therefore come from block-level tags only; inline runs are
+        joined with a space and collapsed.
+        """
+        import warnings
+        from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
+
+        warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
+        soup = BeautifulSoup(html, "lxml")
+        for tag in soup(["script", "style"]):
+            tag.decompose()
+        for cell in soup.find_all(_CELL_TAGS):
+            cell.insert_after(" ")
+        for block in soup.find_all(_BLOCK_TAGS):
+            block.insert_after("\n")
+
+        text = soup.get_text(separator=" ")
+        text = text.replace("\xa0", " ")
+        text = re.sub(r"[^\S\n]+", " ", text)
+        text = re.sub(r" *\n *", "\n", text)
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
+        return EdgarClient.reflow(text)
+
+    @staticmethod
+    def reflow(text: str) -> str:
+        """Rejoin text that arrived one word per line.
+
+        Some filing agents emit each word as its own absolutely-positioned
+        block element — a PDF-to-HTML artifact no tag-level rule can undo.
+        The result is unreadable and unsearchable, so detect it by mean line
+        length and rejoin, keeping blank lines as paragraph breaks.
+        """
+        lines = text.split("\n")
+        if len(lines) < 200:
+            return text
+        mean = sum(len(line) for line in lines) / len(lines)
+        if mean >= 15:
+            return text
+        return re.sub(r"(?<!\n)\n(?!\n)", " ", text)
+
+    @staticmethod
+    def find_excerpts(
+        text: str, needle: str, window: int = 3000, max_hits: int = 10
+    ) -> list[dict[str, Any]]:
+        """Locate a phrase in a large document and return context windows.
+
+        The only practical way to read a multi-megabyte N-CSR or prospectus,
+        where a linear slice would need dozens of round trips.
+        """
+        # Match across any whitespace, so a phrase still hits when the filing's
+        # HTML has broken it across lines or table cells.
+        pattern = re.compile(
+            r"\s+".join(re.escape(w) for w in needle.split()),
+            re.IGNORECASE,
+        )
+        hits: list[dict[str, Any]] = []
+        pos = 0
+        while len(hits) < max_hits:
+            m = pattern.search(text, pos)
+            if not m:
+                break
+            start = max(0, m.start() - window // 2)
+            excerpt = text[start : start + window]
+            hits.append({
+                "offset": m.start(),
+                "excerpt": re.sub(r"\s+", " ", excerpt).strip(),
+            })
+            pos = max(m.end(), m.start() + window // 2)
+        return hits
 
     def extract_snapshot(self, facts: dict) -> dict[str, Any]:
         """Extract key financial metrics from companyfacts."""
@@ -222,17 +436,7 @@ class EdgarClient:
 
     def parse_filing_sections(self, html: str) -> dict[str, dict[str, str]]:
         """Parse 10-K/10-Q HTML into sections by Item number."""
-        import warnings
-        from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
-
-        warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
-        soup = BeautifulSoup(html, "lxml")
-        for tag in soup(["script", "style"]):
-            tag.decompose()
-
-        text = soup.get_text(separator="\n")
-        text = text.replace("\xa0", " ")
-        text = re.sub(r"\n{3,}", "\n\n", text)
+        text = self.html_to_text(html)
 
         matches = list(ITEM_HEADER.finditer(text))
         if not matches:
