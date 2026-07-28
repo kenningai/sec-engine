@@ -30,6 +30,13 @@ Prospectuses and N-CSRs routinely exceed 5 MB. Pass `contains=` to jump
 straight to a phrase and get context windows back, rather than paging through
 the document with `offset=`.
 
+Some filers submit a PDF converted to HTML — each page a background image with
+every word absolutely positioned over it. Such a document has no tables and no
+reading order in its markup, so `filing_document` detects the layout and
+rebuilds the order from the coordinates, marking column breaks with ` | `.
+Without this, figures shred into their digits and columns are lost. Detection
+is structural and conventional filings are unaffected.
+
 When the filer differs from the issuer — as it does for Form 144 and Form 4 —
 the filing won't appear under the issuer in `filings()`. Use `search_filings`,
 which returns the `archive_cik` and document name needed to fetch it.

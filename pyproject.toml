@@ -1,6 +1,6 @@
 [project]
 name = "sec-engine"
-version = "0.6.0"
+version = "0.7.0"
 description = "LLM-optimized SEC EDGAR MCP server"
 license = "MIT"
 authors = [

@@ -74,6 +74,21 @@ SECTION_ALIASES: dict[str, str | tuple[str, str]] = {
     "controls and procedures": "9A",
 }
 
+# Zero-width joiners litter inline-XBRL figures and break numeric parsing.
+_ZERO_WIDTH = re.compile(r"[​‌‍﻿]")
+
+# Geometric-layout filings: a PDF rendered as page images with absolutely
+# positioned text laid over them. Every run carries its own top/left, so the
+# reading order is recoverable from coordinates — and only from coordinates,
+# since DOM order does not follow the visual page.
+_STYLE_COORD = re.compile(r"(top|left):(-?[\d.]+)px")
+_STYLE_FONT_SIZE = re.compile(r"font-size:([\d.]+)px")
+_GEOMETRIC_MIN_RATIO = 0.5   # share of divs that must be positioned
+_GEOMETRIC_MIN_RUNS = 200    # below this, not worth the alternate path
+_COLUMN_GAP_EMS = 2.5        # horizontal gap that reads as a column break
+_WORD_GAP_EMS = 0.30         # smaller gap that still separates two tokens
+_LINE_TOLERANCE_EMS = 0.5    # vertical spread still counted as one line
+
 # Tags that end a line of text, vs. cells that only need separating.
 _BLOCK_TAGS = (
     "p", "div", "br", "tr", "table", "li", "ul", "ol", "hr",
@@ -339,17 +354,117 @@ class EdgarClient:
         soup = BeautifulSoup(html, "lxml")
         for tag in soup(["script", "style"]):
             tag.decompose()
+
+        geometric = EdgarClient.geometric_text(soup)
+        if geometric is not None:
+            return geometric
+
         for cell in soup.find_all(_CELL_TAGS):
             cell.insert_after(" ")
         for block in soup.find_all(_BLOCK_TAGS):
             block.insert_after("\n")
 
         text = soup.get_text(separator=" ")
-        text = text.replace("\xa0", " ")
+        text = _ZERO_WIDTH.sub("", text).replace("\xa0", " ")
         text = re.sub(r"[^\S\n]+", " ", text)
         text = re.sub(r" *\n *", "\n", text)
         text = re.sub(r"\n{3,}", "\n\n", text).strip()
         return EdgarClient.reflow(text)
+
+    @staticmethod
+    def geometric_text(soup) -> str | None:
+        """Rebuild reading order from coordinates, or None if not that layout.
+
+        Some filers submit a PDF converted to HTML: each page becomes a
+        background image with every word laid over it as an absolutely
+        positioned <div>. Such a document has no tables, paragraphs, or
+        reading order in its markup — the DOM sequence does not follow the
+        visual page, so ordinary extraction interleaves unrelated passages
+        and shreds figures ("$197,228" arrives as separate 19/7/,/22/8 runs).
+
+        The layout is fully described by the coordinates, so it is rebuilt
+        from them: group by page, cluster by `top` into visual lines, order
+        each line by `left`. Run text is concatenated VERBATIM because these
+        filers carry word spacing inside the runs themselves ('Fundrise ',
+        'Innovation ', 'Fund, ') — which also reassembles split numbers
+        exactly, since their parts carry no trailing space. Geometry is used
+        only to detect column gaps, where precision does not matter.
+        """
+        divs = soup.find_all("div")
+        if len(divs) < _GEOMETRIC_MIN_RUNS:
+            return None
+        positioned = [d for d in divs if "position:absolute" in (d.get("style") or "")]
+        if len(positioned) / len(divs) < _GEOMETRIC_MIN_RATIO:
+            return None
+
+        pages = [d for d in divs if "page-break-after" in (d.get("style") or "")]
+        if not pages:
+            pages = [soup]
+
+        out: list[str] = []
+        for page in pages:
+            runs = EdgarClient._positioned_runs(page)
+            if not runs:
+                continue
+            # Sort before clustering: DOM order is not reading order here.
+            runs.sort(key=lambda r: (r[0], r[1]))
+            lines: list[list[tuple]] = [[runs[0]]]
+            for run in runs[1:]:
+                tol = max(run[3], lines[-1][-1][3]) * _LINE_TOLERANCE_EMS
+                if abs(run[0] - lines[-1][-1][0]) < tol:
+                    lines[-1].append(run)
+                else:
+                    lines.append([run])
+            rendered = [EdgarClient._render_line(ln) for ln in lines]
+            out.extend(line for line in rendered if line.strip())
+        if not out:
+            return None
+        return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+    @staticmethod
+    def _positioned_runs(page) -> list[tuple[float, float, str, float]]:
+        """Collect (top, left, text, font_size) for each leaf text run."""
+        runs = []
+        for d in page.find_all("div"):
+            style = d.get("style") or ""
+            if "position:absolute" not in style or d.find("div"):
+                continue
+            text = _ZERO_WIDTH.sub("", d.get_text("", strip=False)).replace("\xa0", " ")
+            if not text.strip():
+                continue
+            coords = {k: float(v) for k, v in _STYLE_COORD.findall(style)}
+            if "top" not in coords or "left" not in coords:
+                continue
+            size = _STYLE_FONT_SIZE.search(style)
+            runs.append((
+                coords["top"],
+                coords["left"],
+                text,
+                float(size.group(1)) if size else 160.0,
+            ))
+        return runs
+
+    @staticmethod
+    def _render_line(runs: list[tuple[float, float, str, float]]) -> str:
+        """Order one visual line by x and mark column breaks."""
+        runs.sort(key=lambda r: r[1])
+        parts: list[str] = []
+        prev_end: float | None = None
+        for _top, left, text, size in runs:
+            if prev_end is not None:
+                gap = left - prev_end
+                if gap > size * _COLUMN_GAP_EMS:
+                    parts.append("  |  ")
+                elif gap > size * _WORD_GAP_EMS:
+                    # Separated runs that are not a column break: a word or
+                    # symbol boundary the filer did not encode as a trailing
+                    # space. Split figures sit at gap ~0 and stay joined.
+                    parts.append(" ")
+            parts.append(text)
+            # Crude advance estimate — only ever compared against a multi-em
+            # column threshold, never used to decide word spacing.
+            prev_end = left + len(text.strip()) * size * 0.5
+        return re.sub(r"[^\S\n]+", " ", "".join(parts)).strip()
 
     @staticmethod
     def reflow(text: str) -> str:
